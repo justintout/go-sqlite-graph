@@ -36,7 +36,7 @@ var filterCols = map[string]bool{
 }
 
 type whereClause struct {
-	field    string
+	field    string // column name, or escaped gjson path when isJSON is true
 	op       string
 	value    any
 	inValues []any
@@ -50,6 +50,9 @@ func newWhere(field, op string, value any, isJSON bool) (whereClause, error) {
 		return whereClause{}, fmt.Errorf("graph: invalid column %q; use WhereJSON for properties", field)
 	}
 	w := whereClause{field: field, op: strings.ToUpper(op), value: value, isJSON: isJSON}
+	if isJSON {
+		w.field = escapeGJSONPath(field)
+	}
 	if !validOps[w.op] {
 		return whereClause{}, fmt.Errorf("graph: invalid operator %q", op)
 	}

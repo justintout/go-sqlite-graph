@@ -848,6 +848,67 @@ func TestWhereOperatorsAndNestedJSON(t *testing.T) {
 	}
 }
 
+func TestJSONPathMetacharacters(t *testing.T) {
+	g := openTestGraph(t)
+	ctx := context.Background()
+
+	nodes := []*Node{
+		{Name: "Special", Labels: []string{"Doc"}, Properties: map[string]any{
+			"*":     "star",
+			"#":     42,
+			"@keys": "literal-at",
+			"a?b":   "qmark",
+			"meta": map[string]any{
+				"*":     "nested-star",
+				"#":     "nested-hash",
+				"@keys": "nested-at",
+			},
+		}},
+		{Name: "Plain", Labels: []string{"Doc"}, Properties: map[string]any{
+			"score": 10,
+			"other": "star",
+			"meta":  map[string]any{"normal": "nested-star"},
+		}},
+	}
+	for _, n := range nodes {
+		if err := g.CreateNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Literal metacharacter keys must match only Special, never act as wildcards/modifiers on Plain.
+	for _, tc := range []struct {
+		path string
+		val  any
+	}{
+		{"*", "star"},
+		{"#", 42},
+		{"@keys", "literal-at"},
+		{"a?b", "qmark"},
+		{"meta.*", "nested-star"},
+		{"meta.#", "nested-hash"},
+		{"meta.@keys", "nested-at"},
+	} {
+		res, err := g.Match("Doc").WhereJSON(tc.path, "=", tc.val).Return("name", tc.path).Run(ctx)
+		if err != nil {
+			t.Fatalf("path %q: %v", tc.path, err)
+		}
+		if res.Len() != 1 || res.Nodes()[0].Name != "Special" {
+			t.Fatalf("path %q: got %v, want [Special]", tc.path, nodeNames(res.Nodes()))
+		}
+		if _, ok := res.Nodes()[0].Properties[tc.path]; !ok {
+			t.Errorf("path %q: missing in returned properties %#v", tc.path, res.Nodes()[0].Properties)
+		}
+	}
+
+	// Hostile gjson syntax must not match Plain's fields or trigger modifiers/static/lines.
+	for _, path := range []string{"sc?re", "score|@reverse", "!true", "{score}", "..0.score"} {
+		if n, err := g.Match("Doc").WhereJSON(path, "IS NOT", nil).Count(ctx); err != nil || n != 0 {
+			t.Errorf("path %q matched %d nodes (err=%v), want 0", path, n, err)
+		}
+	}
+}
+
 func TestConcurrentReadsAndWrites(t *testing.T) {
 	g := openTestGraph(t)
 	ctx := context.Background()
