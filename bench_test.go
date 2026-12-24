@@ -527,3 +527,164 @@ func BenchmarkBreadthFirst(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkColdLoad measures cold-start index build time from an on-disk
+// SQLite database (10k nodes, 30k edges) on first query after Open.
+func BenchmarkColdLoad(b *testing.B) {
+	uri := "file:" + b.TempDir() + "/cold.db"
+	ctx := context.Background()
+	seed, err := Open(uri, &Options{PoolSize: 2})
+	if err != nil {
+		b.Fatal(err)
+	}
+	buildRandomGraphTx(b, seed, 10000, 3, func(i int) map[string]any { return map[string]any{"idx": i} })
+	seed.Close()
+
+	b.ResetTimer()
+	for range b.N {
+		g, err := Open(uri, &Options{PoolSize: 2})
+		if err != nil {
+			b.Fatal(err)
+		}
+		res, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 3).Return("name").Run(ctx)
+		if err != nil || res.Len() == 0 {
+			g.Close()
+			b.Fatalf("cold query failed: %v", err)
+		}
+		g.Close()
+	}
+}
+
+// BenchmarkMixedReadWrite measures interleaved traversals (90%) and live edge
+// mutations (10%) on a 10k-node graph with a warm index.
+func BenchmarkMixedReadWrite(b *testing.B) {
+	g := openBenchGraph(b)
+	ids := buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any { return map[string]any{"idx": i} })
+	ctx := context.Background()
+	// Warm index before timing.
+	if _, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 3).Return("name").Run(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		if i%10 == 0 {
+			e := &Edge{SourceID: ids[i%len(ids)], TargetID: ids[(i*7+1)%len(ids)], Type: "LINK"}
+			if err := g.CreateEdge(ctx, e); err != nil {
+				b.Fatal(err)
+			}
+		} else {
+			res, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 3).Return("name").Run(ctx)
+			if err != nil || res.Len() == 0 {
+				b.Fatalf("mixed read failed: %v", err)
+			}
+		}
+	}
+}
+
+// BenchmarkWhereJSON measures JSON property filtering on a 10k-node graph.
+func BenchmarkWhereJSON(b *testing.B) {
+	g := openBenchGraph(b)
+	buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any {
+		return map[string]any{"idx": i, "address": map[string]any{"city": fmt.Sprintf("city%d", i%100)}}
+	})
+	ctx := context.Background()
+
+	b.Run("range", func(b *testing.B) {
+		for range b.N {
+			res, err := g.Match("Node").WhereJSON("idx", ">=", 9900).Return("name").Run(ctx)
+			if err != nil || res.Len() != 100 {
+				b.Fatalf("got %d, %v", res.Len(), err)
+			}
+		}
+	})
+	b.Run("nested", func(b *testing.B) {
+		for range b.N {
+			res, err := g.Match("Node").WhereJSON("address.city", "=", "city42").Return("name").Run(ctx)
+			if err != nil || res.Len() != 100 {
+				b.Fatalf("got %d, %v", res.Len(), err)
+			}
+		}
+	})
+}
+
+// BenchmarkWithLabels measures 4-hop traversal returning node labels on a 10k-node graph.
+func BenchmarkWithLabels(b *testing.B) {
+	g := openBenchGraph(b)
+	buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any { return nil })
+	ctx := context.Background()
+
+	b.ResetTimer()
+	for range b.N {
+		res, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 4).Return("name").WithLabels().Run(ctx)
+		if err != nil || res.Len() == 0 {
+			b.Fatalf("got %v", err)
+		}
+	}
+}
+
+// BenchmarkEdgesBetween measures induced subgraph edge lookup among reached nodes.
+func BenchmarkEdgesBetween(b *testing.B) {
+	g := openBenchGraph(b)
+	buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any { return nil })
+	ctx := context.Background()
+
+	res, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 4).Return("id").Run(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ids := make([]int64, res.Len())
+	for i, n := range res.Nodes() {
+		ids[i] = n.ID
+	}
+
+	b.ResetTimer()
+	for range b.N {
+		edges, err := g.EdgesBetween(ctx, ids, "LINK")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(edges) == 0 {
+			b.Fatal("expected edges")
+		}
+	}
+}
+
+// BenchmarkCount measures traversal cardinality queries on a 10k-node graph.
+func BenchmarkCount(b *testing.B) {
+	g := openBenchGraph(b)
+	buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any { return nil })
+	ctx := context.Background()
+
+	for _, hops := range []int{1, 3, 6} {
+		b.Run(fmt.Sprintf("hops=%d", hops), func(b *testing.B) {
+			for range b.N {
+				n, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, hops).Count(ctx)
+				if err != nil || n == 0 {
+					b.Fatalf("count=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkParallelTraversal measures multi-core concurrent traversal scaling.
+func BenchmarkParallelTraversal(b *testing.B) {
+	g := openBenchGraph(b)
+	buildRandomGraphTx(b, g, 10000, 3, func(i int) map[string]any { return nil })
+	ctx := context.Background()
+	if _, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 3).Return("name").Run(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			res, err := g.Match("Node").Where("name", "=", "n0").Related("LINK", 1, 3).Return("name").Run(ctx)
+			if err != nil || res.Len() == 0 {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

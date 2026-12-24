@@ -4,7 +4,7 @@
 
 A labeled property graph database for Go, stored in SQLite. It uses the pure-Go `modernc.org/sqlite` driver, so it needs no CGo.
 
-Nodes and edges have fixed columns plus a JSON properties document. A query builder compiles traversals to SQL, using recursive CTEs for multi-hop paths.
+Nodes and edges have fixed columns plus a JSON properties document, persisted durably in SQLite. Queries run against a lazily-loaded in-memory CSR/CSC topology and metadata index kept in sync on writes, so traversals scale with the number of nodes reached rather than graph size.
 
 ```go
 g, _ := graph.Open("file:my.db", nil)
@@ -55,7 +55,9 @@ g, err := graph.Open("file:my.db", &graph.Options{AutoMigrate: &f, PoolSize: 4})
 err = g.Migrate(ctx)
 ```
 
-`Open` takes a SQLite URI. Every connection opens in WAL mode with foreign keys on. `PoolSize` defaults to 10.
+`Open` takes a SQLite URI. Every connection opens in WAL mode with foreign keys on, `synchronous = NORMAL`, memory temp storage, and a 64 MiB page cache. `PoolSize` defaults to 10.
+
+If another process modifies the SQLite file directly outside `*Graph`, call `g.Reload(ctx)` to refresh the in-memory index.
 
 ### Nodes
 
@@ -188,7 +190,7 @@ The operators are `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN
 
 A step takes between 1 and `graph.MaxHops` (10) hops. A start node is in the result only if the step reaches it, for example through a cycle. Cycles do not loop forever: a walk expands each node at most once per depth.
 
-By default, query results populate every `Node` field except `Labels`, because reading labels makes queries about 40% slower. `WithLabels` adds them to the returned fields, and `Return` can name `labels`. Query results do not include edges; read them with `EdgesBetween`. `Return` sets `ID` plus the named fields: `name`, `labels`, `created_at`, `updated_at`, `properties`, or a property path. A property whose name matches one of those columns can only be filtered, not returned. It sets a property path as a key in `Properties` and leaves every other field zero. Returning fewer fields skips JSON decoding, which is a large share of the cost of big traversals.
+By default, query results populate every `Node` field except `Labels`. `WithLabels` adds them to the returned fields, and `Return` can name `labels`. Query results do not include edges; read them with `EdgesBetween`. `Return` sets `ID` plus the named fields: `name`, `labels`, `created_at`, `updated_at`, `properties`, or a property path. A property whose name matches one of those columns can only be filtered, not returned. It sets a property path as a key in `Properties` and leaves every other field zero. Returning fewer fields skips JSON decoding, which is a large share of the cost of big traversals.
 
 `Count` ignores `Limit` and `Offset`.
 
@@ -196,9 +198,7 @@ Builder errors, such as an unknown column or a hop count out of range, are retur
 
 #### Breadth-first steps
 
-By default, a multi-hop step expands a node once for every depth at which it is reachable. On a dense graph with cycles, most nodes are reachable at many depths. `BreadthFirst` makes the last step expand each node once. The results are the same.
-
-`BreadthFirst` adds a fixed cost per hop level, so it is slower when the walk rarely revisits nodes. Measure your graph before using it. It requires a minimum of 1 hop.
+For `minHops == 1`, traversals always expand each reached node at most once using a sparse bitset BFS, so chains, trees, and dense cyclic graphs are all fast by default. `BreadthFirst` validates `minHops == 1` and is retained for API compatibility.
 
 ### Results
 
@@ -218,11 +218,11 @@ count := res.Len()
 
 ## Design
 
-- Multi-hop steps compile to recursive CTEs. `UNION` deduplicates on (node, depth), which stops cycles and bounds the work at each depth.
-- Each step yields a set of node IDs. The query reads node rows only for the final set.
-- Edge indexes cover `(source_id, type, target_id)` and `(target_id, type, source_id)`, so a hop reads only the index.
-- Nodes can have many labels, stored in `node_labels`. Each edge has one type.
-- `id`, `name`, and the timestamps are columns. Other properties are a JSON column, queried with SQLite's `->>` operator.
+- SQLite is the durable source of truth: every write commits to SQLite first, using direct prepared statements and WAL mode (`synchronous = NORMAL`).
+- On the first read query, `*Graph` lazily builds an in-memory per-edge-type Compressed Sparse Row / Compressed Sparse Column (CSR/CSC) topology index alongside pointer-free packed arenas for node names, labels, deduplicated timestamps, and bounded raw JSON properties (up to 64 MiB; larger property stores fall back to SQLite per row).
+- Traversals run in Go over contiguous `[]uint32` CSR slices using pooled, touched-word sparse bitsets (`sync.Pool`), avoiding SQLite recursive CTE temporary B-trees and scaling in `O(reached)` independent of total graph size.
+- Live writes apply O(1) incremental deltas and compact automatically; uncommitted `*Tx` writes remain isolated until `Commit` and discard cleanly on `Rollback`.
+- Edge indexes in SQLite still cover `(source_id, type, target_id)` and `(target_id, type, source_id)` for foreign-key cascades and direct SQL compatibility.
 - Connections come from a `sqlitex.Pool` or `sqlitemigration.Pool`.
 
 ## Benchmarks

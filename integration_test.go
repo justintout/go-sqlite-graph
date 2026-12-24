@@ -629,3 +629,262 @@ func TestBreadthFirstRequiresMinHopsOne(t *testing.T) {
 		t.Error("BreadthFirst accepted minHops of 2")
 	}
 }
+
+func TestIndexCoherenceAfterMutations(t *testing.T) {
+	g := openTestGraph(t)
+	ctx := context.Background()
+	alice, bob, charlie, _, _, _, _ := buildSocialGraph(t, g)
+
+	// Warm the in-memory index first.
+	if n, err := g.Match("Person").Count(ctx); err != nil || n != 5 {
+		t.Fatalf("initial count = %d, %v; want 5", n, err)
+	}
+
+	// Add a new node and two parallel edges (multigraph).
+	frank := &Node{Name: "Frank", Labels: []string{"Person"}, Properties: map[string]any{"age": 50}}
+	if err := g.CreateNode(ctx, frank); err != nil {
+		t.Fatal(err)
+	}
+	e1 := &Edge{SourceID: charlie.ID, TargetID: frank.ID, Type: "KNOWS"}
+	e2 := &Edge{SourceID: charlie.ID, TargetID: frank.ID, Type: "KNOWS"}
+	if err := g.CreateEdge(ctx, e1); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.CreateEdge(ctx, e2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete one parallel edge: Frank must still be reachable.
+	if err := g.DeleteEdge(ctx, e1.ID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := g.Match("Person").Where("name", "=", "Charlie").Related("KNOWS", 1, 1).Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsAll(nodeNames(res.Nodes()), "Frank") {
+		t.Fatalf("after deleting 1 of 2 parallel edges: got %v, want Frank", nodeNames(res.Nodes()))
+	}
+
+	// Change second edge type from KNOWS to MENTORS.
+	e2.Type = "MENTORS"
+	if err := g.UpdateEdge(ctx, e2); err != nil {
+		t.Fatal(err)
+	}
+	res, err = g.Match("Person").Where("name", "=", "Charlie").Related("KNOWS", 1, 1).Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsAny(nodeNames(res.Nodes()), "Frank") {
+		t.Fatalf("Frank still reachable via KNOWS after UpdateEdge: %v", nodeNames(res.Nodes()))
+	}
+	res, err = g.Match("Person").Where("name", "=", "Charlie").Related("MENTORS", 1, 1).Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsAll(nodeNames(res.Nodes()), "Frank") {
+		t.Fatalf("Frank not reachable via MENTORS after UpdateEdge: %v", nodeNames(res.Nodes()))
+	}
+
+	// Rename Bob, update labels & properties, then verify queries reflect changes.
+	bob.Name = "Robert"
+	bob.Labels = []string{"Person", "VIP"}
+	bob.Properties = map[string]any{"age": 26}
+	if err := g.UpdateNode(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := g.Match("Person").Where("name", "=", "Bob").Count(ctx); err != nil || n != 0 {
+		t.Errorf("old name count = %d, %v; want 0", n, err)
+	}
+	if n, err := g.Match("VIP").Where("name", "=", "Robert").WhereJSON("age", "=", 26).Count(ctx); err != nil || n != 1 {
+		t.Errorf("updated node count = %d, %v; want 1", n, err)
+	}
+
+	// Delete Robert (cascades Alice->Robert->Charlie): Alice should reach nobody via KNOWS.
+	if err := g.DeleteNode(ctx, bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	res, err = g.Match("Person").Where("id", "=", alice.ID).Related("KNOWS", 1, 3).Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Len() != 0 {
+		t.Errorf("Alice reached %v after deleting bridge node Bob", nodeNames(res.Nodes()))
+	}
+}
+
+func TestTxIsolationAndRollbackWithIndex(t *testing.T) {
+	g := openTestGraph(t)
+	ctx := context.Background()
+	buildSocialGraph(t, g)
+
+	// Warm index.
+	if n, err := g.Match("Person").Count(ctx); err != nil || n != 5 {
+		t.Fatalf("count = %d, %v; want 5", n, err)
+	}
+
+	// Uncommitted tx writes are visible inside tx, invisible after rollback.
+	tx, err := g.BeginTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghost := &Node{Name: "Ghost", Labels: []string{"Person"}}
+	if err := tx.CreateNode(ctx, ghost); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := tx.Match("Person").Count(ctx); err != nil || n != 6 {
+		t.Fatalf("in-tx count = %d, %v; want 6", n, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := g.Match("Person").Count(ctx); err != nil || n != 5 {
+		t.Fatalf("post-rollback count = %d, %v; want 5", n, err)
+	}
+
+	// Committed tx writes update the index.
+	tx, err = g.BeginTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := &Node{Name: "Grace", Labels: []string{"Person"}}
+	if err := tx.CreateNode(ctx, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := g.Match("Person").Where("name", "=", "Grace").Count(ctx); err != nil || n != 1 {
+		t.Fatalf("post-commit count = %d, %v; want 1", n, err)
+	}
+}
+
+func TestReloadAfterExternalWrite(t *testing.T) {
+	uri := "file:" + t.TempDir() + "/reload.db"
+	ctx := context.Background()
+	g1, err := Open(uri, &Options{PoolSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g1.Close()
+
+	if err := g1.CreateNode(ctx, &Node{Name: "One", Labels: []string{"Item"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := g1.Match("Item").Count(ctx); err != nil || n != 1 {
+		t.Fatalf("g1 count = %d, %v; want 1", n, err)
+	}
+
+	g2, err := Open(uri, &Options{PoolSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g2.Close()
+	if err := g2.CreateNode(ctx, &Node{Name: "Two", Labels: []string{"Item"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g1.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := g1.Match("Item").Count(ctx); err != nil || n != 2 {
+		t.Fatalf("after Reload count = %d, %v; want 2", n, err)
+	}
+}
+
+func TestWhereOperatorsAndNestedJSON(t *testing.T) {
+	g := openTestGraph(t)
+	ctx := context.Background()
+
+	nodes := []*Node{
+		{Name: "Alice", Labels: []string{"User"}, Properties: map[string]any{
+			"note":    `hello "world" \ café`,
+			"score":   9.5,
+			"address": map[string]any{"city": "NYC", "zip": "10001"},
+		}},
+		{Name: "alicia", Labels: []string{"User"}, Properties: map[string]any{
+			"score":   7.25,
+			"address": map[string]any{"city": "Boston"},
+		}},
+		{Name: "Bob", Labels: []string{"User"}, Properties: map[string]any{
+			"score": 4.0,
+		}},
+	}
+	for _, n := range nodes {
+		if err := g.CreateNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Case-insensitive ASCII LIKE.
+	res, err := g.Match("User").Where("name", "LIKE", "ali%").Run(ctx)
+	if err != nil || res.Len() != 2 {
+		t.Fatalf("LIKE ali%%: len=%d err=%v, want 2", res.Len(), err)
+	}
+	res, err = g.Match("User").Where("name", "NOT LIKE", "ali%").Run(ctx)
+	if err != nil || res.Len() != 1 || res.Nodes()[0].Name != "Bob" {
+		t.Fatalf("NOT LIKE ali%%: got %v err=%v, want [Bob]", nodeNames(res.Nodes()), err)
+	}
+
+	// Nested JSON filter + Return nested path + escaped string round-trip.
+	res, err = g.Match("User").WhereJSON("address.city", "=", "NYC").Return("name", "address.city", "note").Run(ctx)
+	if err != nil || res.Len() != 1 {
+		t.Fatalf("nested path: len=%d err=%v, want 1", res.Len(), err)
+	}
+	got := res.Nodes()[0]
+	if got.Properties["address.city"] != "NYC" || got.Properties["note"] != `hello "world" \ café` {
+		t.Errorf("got props %#v", got.Properties)
+	}
+
+	// IS NULL / IS NOT NULL on JSON path.
+	if n, err := g.Match("User").WhereJSON("address.city", "IS", nil).Count(ctx); err != nil || n != 1 {
+		t.Errorf("IS NULL count = %d, %v; want 1", n, err)
+	}
+	if n, err := g.Match("User").WhereJSON("address.city", "IS NOT", nil).Count(ctx); err != nil || n != 2 {
+		t.Errorf("IS NOT NULL count = %d, %v; want 2", n, err)
+	}
+	if n, err := g.Match("User").WhereJSON("score", ">=", 7.25).Count(ctx); err != nil || n != 2 {
+		t.Errorf("score >= 7.25 count = %d, %v; want 2", n, err)
+	}
+}
+
+func TestConcurrentReadsAndWrites(t *testing.T) {
+	g := openTestGraph(t)
+	ctx := context.Background()
+	buildSocialGraph(t, g)
+
+	done := make(chan error, 8)
+	for w := range 4 {
+		go func(id int) {
+			for i := range 50 {
+				res, err := g.Match("Person").Where("name", "=", "Alice").Related("KNOWS", 1, 3).Run(ctx)
+				if err != nil {
+					done <- err
+					return
+				}
+				if res.Len() == 0 {
+					done <- fmt.Errorf("reader %d iter %d: empty", id, i)
+					return
+				}
+			}
+			done <- nil
+		}(w)
+	}
+	for w := range 2 {
+		go func(id int) {
+			for i := range 20 {
+				n := &Node{Name: fmt.Sprintf("w%d_%d", id, i), Labels: []string{"Extra"}}
+				if err := g.CreateNode(ctx, n); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}(w)
+	}
+	for range 6 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

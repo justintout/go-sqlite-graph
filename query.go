@@ -2,7 +2,6 @@ package graph
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -22,7 +21,7 @@ const (
 // MaxHops is the maximum allowed hop depth for traversal queries.
 const MaxHops = 10
 
-// validOps is the whitelist of allowed SQL operators.
+// validOps is the whitelist of allowed filter operators.
 var validOps = map[string]bool{
 	"=": true, "!=": true, "<>": true,
 	">": true, "<": true, ">=": true, "<=": true,
@@ -32,19 +31,17 @@ var validOps = map[string]bool{
 }
 
 // filterCols is the whitelist of node columns Where and WhereRel accept.
-// Column names are written into the SQL text, so nothing else may pass.
 var filterCols = map[string]bool{
 	"id": true, "name": true, "created_at": true, "updated_at": true, "properties": true,
 }
 
 type whereClause struct {
-	field  string
-	op     string
-	value  any
-	isJSON bool
-	// elem is a zero value of the slice element type for IN and NOT IN, whose
-	// value is the slice encoded as a JSON array. It picks the property cast.
-	elem any
+	field    string
+	op       string
+	value    any
+	inValues []any
+	isJSON   bool
+	castKind castMode
 }
 
 // newWhere validates a filter on a column, or on a property path if isJSON.
@@ -57,20 +54,23 @@ func newWhere(field, op string, value any, isJSON bool) (whereClause, error) {
 		return whereClause{}, fmt.Errorf("graph: invalid operator %q", op)
 	}
 	if w.op != "IN" && w.op != "NOT IN" {
+		if isJSON {
+			w.castKind = castModeFor(value)
+		}
 		return w, nil
 	}
-	// The list is bound as one JSON array so the SQL text, and so the
-	// connection's prepared statement cache, does not vary with its length.
 	v := reflect.ValueOf(value)
 	if v.Kind() != reflect.Slice || v.Type().Elem().Kind() == reflect.Uint8 {
 		return whereClause{}, fmt.Errorf("graph: %s requires a slice value, got %T", w.op, value)
 	}
-	b, err := json.Marshal(value)
-	if err != nil {
-		return whereClause{}, fmt.Errorf("graph: encode %s list: %w", w.op, err)
+	n := v.Len()
+	w.inValues = make([]any, n)
+	for i := range n {
+		w.inValues[i] = v.Index(i).Interface()
 	}
-	w.value = string(b)
-	w.elem = reflect.Zero(v.Type().Elem()).Interface()
+	if isJSON {
+		w.castKind = castModeFor(reflect.Zero(v.Type().Elem()).Interface())
+	}
 	return w, nil
 }
 
@@ -80,17 +80,17 @@ type relStep struct {
 	minHops   int
 	maxHops   int
 	wheres    []whereClause
-	// breadthFirst compiles the step with writeBFS.
-	breadthFirst bool
 }
 
 // Query is a fluent builder for graph traversal queries.
 type Query struct {
 	g          *Graph
-	conn       *sqlite.Conn // set when running inside a Tx
+	tx         *Tx
 	matchLabel string
 	wheres     []whereClause
 	rels       []relStep
+	whereBuf   [2]whereClause
+	relBuf     [2]relStep
 	returnCols []string
 	withLabels bool
 	limitVal   int
@@ -100,10 +100,13 @@ type Query struct {
 
 // Match starts a query by filtering nodes with the given label.
 func (g *Graph) Match(label string) *Query {
-	return &Query{
+	q := &Query{
 		g:          g,
 		matchLabel: label,
 	}
+	q.wheres = q.whereBuf[:0]
+	q.rels = q.relBuf[:0]
+	return q
 }
 
 // Where adds a column-level filter on the starting node set.
@@ -156,17 +159,10 @@ func (q *Query) RelatedDir(edgeType string, dir Direction, minHops, maxHops int)
 	return q
 }
 
-// BreadthFirst makes the most recent Related() step expand each reached node
-// once. By default a multi-hop step deduplicates on (node, depth), so a node
-// reachable at several depths is expanded at each of them. Results are the
-// same either way.
-//
-// Breadth-first pays a fixed cost per hop level, so it helps only when the
-// walk revisits many nodes, as on densely connected graphs with cycles. On a
-// 500-node graph with 5 edges per node, a 10-hop step drops from 9.5ms to
-// 2.0ms; on a 100-node chain it rises from 40µs to 243µs. Measure before
-// choosing it. It requires minHops == 1: nodes reachable only at an exact
-// larger depth are discarded by a visited set.
+// BreadthFirst validates that the most recent Related() step starts at minHops
+// of 1. The in-memory CSR engine always expands each node at most once for
+// minHops == 1 traversals, so BreadthFirst is now automatic and retained for
+// API compatibility.
 func (q *Query) BreadthFirst() *Query {
 	if len(q.rels) == 0 {
 		q.err = fmt.Errorf("graph: BreadthFirst called without a preceding Related()")
@@ -177,7 +173,6 @@ func (q *Query) BreadthFirst() *Query {
 		q.err = fmt.Errorf("graph: BreadthFirst requires minHops of 1, got %d", r.minHops)
 		return q
 	}
-	r.breadthFirst = r.maxHops > 1
 	return q
 }
 
@@ -243,25 +238,50 @@ func (q *Query) Offset(n int) *Query {
 	return q
 }
 
+func (q *Query) resolveIndex(ctx context.Context) (idx *memIndex, conn *sqlite.Conn, unlockIdx, putConn bool, err error) {
+	if q.tx != nil && q.tx.wrote {
+		idx, err = loadIndex(q.tx.conn)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		return idx, q.tx.conn, false, false, nil
+	}
+
+	idx, err = q.g.acquireIndexRLock(ctx)
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	if idx.propsCached {
+		return idx, nil, true, false, nil
+	}
+
+	if q.tx != nil {
+		return idx, q.tx.conn, true, false, nil
+	}
+	conn, err = q.g.conn(ctx)
+	if err != nil {
+		q.g.idxMu.RUnlock()
+		return nil, nil, false, false, err
+	}
+	return idx, conn, true, true, nil
+}
+
 // Run executes the query and returns results.
 func (q *Query) Run(ctx context.Context) (*Result, error) {
 	if q.err != nil {
 		return nil, q.err
 	}
-
-	compiled := q.compile(false)
-
-	conn := q.conn
-	if conn == nil {
-		var err error
-		conn, err = q.g.conn(ctx)
-		if err != nil {
-			return nil, err
-		}
+	idx, conn, unlockIdx, putConn, err := q.resolveIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if putConn {
 		defer q.g.put(conn)
 	}
-
-	return compiled.execute(conn)
+	if unlockIdx {
+		defer q.g.idxMu.RUnlock()
+	}
+	return q.exec(idx, conn)
 }
 
 // Count executes the query and returns only the count of matching results.
@@ -269,18 +289,15 @@ func (q *Query) Count(ctx context.Context) (int64, error) {
 	if q.err != nil {
 		return 0, q.err
 	}
-
-	compiled := q.compile(true)
-
-	conn := q.conn
-	if conn == nil {
-		var err error
-		conn, err = q.g.conn(ctx)
-		if err != nil {
-			return 0, err
-		}
+	idx, conn, unlockIdx, putConn, err := q.resolveIndex(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if putConn {
 		defer q.g.put(conn)
 	}
-
-	return compiled.executeCount(conn)
+	if unlockIdx {
+		defer q.g.idxMu.RUnlock()
+	}
+	return q.execCount(idx, conn)
 }
