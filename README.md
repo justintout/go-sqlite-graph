@@ -27,7 +27,7 @@ for _, n := range results.Nodes() {
 go get github.com/justintout/go-sqlite-graph
 ```
 
-Requires Go 1.23 or later. The `graph` package depends only on `zombiezen.com/go/sqlite`. The [`viz`](viz) subpackage renders nodes and edges as interactive HTML and adds `go-echarts`.
+Requires Go 1.23 or later. The `graph` package depends only on `zombiezen.com/go/sqlite` and `github.com/tidwall/gjson`. The [`viz`](viz) subpackage renders nodes and edges as interactive HTML and adds `go-echarts`.
 
 ## Schema
 

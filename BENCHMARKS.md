@@ -12,7 +12,7 @@ BenchmarkTraversalChain/hops=10                          1.71 µs   4819 B/op   
 
 BenchmarkTraversalFanout/depth=2                         1.89 µs   5763 B/op      28 allocs/op  (13 nodes)
 BenchmarkTraversalFanout/depth=4                        16.88 µs  52742 B/op     244 allocs/op  (121 nodes)
-BenchmarkTraversalFanout/depth=6                       154.18 µs 475578 B/op    2190 allocs/op  (1093 nodes)
+BenchmarkTraversalFanout/depth=6                       412.64 µs 554950 B/op    8743 allocs/op  (1093 nodes)
 
 BenchmarkTraversalDense/hops=1                          985.0 ns   2681 B/op      16 allocs/op  (500 nodes, 5 edges/node)
 BenchmarkTraversalDense/hops=3                          21.58 µs  60218 B/op     345 allocs/op
@@ -20,21 +20,21 @@ BenchmarkTraversalDense/hops=10                         79.18 µs 223172 B/op   
 
 BenchmarkTraversalLarge/out/hops=1                      665.1 ns   1824 B/op      13 allocs/op  (10k nodes, 3 edges/node)
 BenchmarkTraversalLarge/out/hops=3                       6.01 µs  17681 B/op     121 allocs/op
-BenchmarkTraversalLarge/out/hops=6                     142.53 µs 447915 B/op    3019 allocs/op
+BenchmarkTraversalLarge/out/hops=6                     366.27 µs 513640 B/op    8124 allocs/op
 BenchmarkTraversalLarge/both/hops=1                      1.10 µs   3169 B/op      22 allocs/op
 BenchmarkTraversalLarge/both/hops=3                     31.63 µs  97426 B/op     652 allocs/op
 BenchmarkTraversalLarge/both/hops=4                    159.15 µs 504524 B/op    3363 allocs/op
 
-BenchmarkReturn/all                                    803.85 µs 1481003 B/op  19936 allocs/op  (6 hops over 10k nodes, 10 props/node)
-BenchmarkReturn/id                                      12.82 µs   98827 B/op      4 allocs/op
-BenchmarkReturn/name                                    14.72 µs   98858 B/op      4 allocs/op
-BenchmarkReturn/name+2props                            356.14 µs  464237 B/op   4038 allocs/op
+BenchmarkReturn/all                                      2.91 ms 2325110 B/op  48763 allocs/op  (6 hops over 10k nodes, 10 props/node)
+BenchmarkReturn/id                                      12.34 µs   98818 B/op      4 allocs/op
+BenchmarkReturn/name                                    14.13 µs   98821 B/op      4 allocs/op
+BenchmarkReturn/name+2props                            411.68 µs  464399 B/op   4065 allocs/op
 
 BenchmarkMatchSimple/nodes=100                          241.0 ns     632 B/op      5 allocs/op
 BenchmarkMatchSimple/nodes=10000                        231.8 ns     633 B/op      5 allocs/op
 
-BenchmarkWhereJSON/range                               332.60 µs   10872 B/op      5 allocs/op  (10k nodes scanned)
-BenchmarkWhereJSON/nested                              510.15 µs   10872 B/op      5 allocs/op  (10k nodes, nested path)
+BenchmarkWhereJSON/range                               593.52 µs   10870 B/op      5 allocs/op  (10k nodes scanned)
+BenchmarkWhereJSON/nested                              486.27 µs   10871 B/op      5 allocs/op  (10k nodes, nested path)
 BenchmarkWithLabels                                      4.42 µs   14365 B/op    125 allocs/op  (4 hops on 10k nodes)
 BenchmarkEdgesBetween                                  116.67 µs   35939 B/op    740 allocs/op
 BenchmarkCount/hops=1                                   162.5 ns     448 B/op      1 allocs/op
@@ -44,10 +44,10 @@ BenchmarkParallelTraversal                              982.1 ns    4282 B/op   
 
 BenchmarkColdLoad                                        7.69 ms 4909921 B/op  80518 allocs/op  (on disk, 10k nodes, 30k edges)
 BenchmarkMixedReadWrite                                  2.64 µs    5329 B/op      5 allocs/op  (90% 3-hop reads, 10% live writes)
-BenchmarkCreateNode                                     15.24 µs     996 B/op     15 allocs/op
+BenchmarkCreateNode                                     15.41 µs    1071 B/op     21 allocs/op
 BenchmarkCreateNodeFile                                 38.26 µs     998 B/op     15 allocs/op  (on disk, WAL)
 BenchmarkCreateEdge                                      6.68 µs     619 B/op     10 allocs/op
-BenchmarkBulkInsertTx/batch=1000                         6.59 ms  483983 B/op   7516 allocs/op
+BenchmarkBulkInsertTx/batch=1000                         7.22 ms  555791 B/op  13519 allocs/op
 ```
 
 ## Comparison vs C SQLite and GraphQLite
