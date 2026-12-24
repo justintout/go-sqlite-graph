@@ -2,11 +2,9 @@ package graph
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 // Edge represents a directed, typed relationship between two nodes.
@@ -27,8 +25,20 @@ func (g *Graph) CreateEdge(ctx context.Context, e *Edge) error {
 	if err != nil {
 		return err
 	}
-	defer g.put(conn)
-	return createEdgeInternal(conn, e)
+	err = createEdgeInternal(conn, e)
+	g.put(conn)
+	if err != nil {
+		return err
+	}
+	if g.hasIndex() {
+		g.applyIndexOp(indexOp{
+			kind:     opAddEdge,
+			srcID:    e.SourceID,
+			dstID:    e.TargetID,
+			edgeType: e.Type,
+		})
+	}
+	return nil
 }
 
 // GetEdge retrieves an edge by ID.
@@ -47,8 +57,28 @@ func (g *Graph) UpdateEdge(ctx context.Context, e *Edge) error {
 	if err != nil {
 		return err
 	}
-	defer g.put(conn)
-	return updateEdgeInternal(conn, e)
+	needMeta := g.hasIndex()
+	var srcID, dstID int64
+	var oldType string
+	var hasMeta bool
+	if needMeta {
+		srcID, dstID, oldType, hasMeta = edgeTopology(conn, e.ID)
+	}
+	err = updateEdgeInternal(conn, e)
+	g.put(conn)
+	if err != nil {
+		return err
+	}
+	if hasMeta && oldType != e.Type {
+		g.applyIndexOp(indexOp{
+			kind:     opUpdateEdge,
+			srcID:    srcID,
+			dstID:    dstID,
+			oldType:  oldType,
+			edgeType: e.Type,
+		})
+	}
+	return nil
 }
 
 // DeleteEdge removes an edge by ID.
@@ -57,20 +87,140 @@ func (g *Graph) DeleteEdge(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	defer g.put(conn)
-	return deleteEdgeInternal(conn, id)
+	var srcID, dstID int64
+	var edgeType string
+	var hasMeta bool
+	if g.hasIndex() {
+		srcID, dstID, edgeType, hasMeta = edgeTopology(conn, id)
+	}
+	err = deleteEdgeInternal(conn, id)
+	g.put(conn)
+	if err != nil {
+		return err
+	}
+	if hasMeta {
+		g.applyIndexOp(indexOp{
+			kind:     opDeleteEdge,
+			srcID:    srcID,
+			dstID:    dstID,
+			edgeType: edgeType,
+		})
+	}
+	return nil
 }
 
 // EdgesBetween returns the edges whose source and target are both in nodeIDs,
 // in no guaranteed order. With types given, it returns only edges of those
 // types.
 func (g *Graph) EdgesBetween(ctx context.Context, nodeIDs []int64, types ...string) ([]*Edge, error) {
+	if len(nodeIDs) == 0 {
+		return nil, nil
+	}
+
+	// If the in-memory index is loaded, filter to only source IDs that actually
+	// have a matching edge into nodeIDs before hitting SQLite.
+	activeSources := nodeIDs
+	g.idxMu.RLock()
+	if idx := g.idx; idx != nil {
+		activeSources = filterEdgeSources(idx, nodeIDs, types)
+	}
+	g.idxMu.RUnlock()
+	if len(activeSources) == 0 {
+		return nil, nil
+	}
+
 	conn, err := g.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer g.put(conn)
-	return edgesBetweenInternal(conn, nodeIDs, types)
+	return edgesBetweenSources(conn, activeSources, nodeIDs, types)
+}
+
+func filterEdgeSources(idx *memIndex, nodeIDs []int64, types []string) []int64 {
+	slotSet := make(map[uint32]struct{}, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if u, ok := idx.idToSlot(id); ok && idx.isAlive(u) {
+			slotSet[u] = struct{}{}
+		}
+	}
+	if len(slotSet) == 0 {
+		return nil
+	}
+
+	var adjs []*edgeTypeAdj
+	if len(types) > 0 {
+		for _, t := range types {
+			if adj := idx.edgeTypes[t]; adj != nil {
+				adjs = append(adjs, adj)
+			}
+		}
+	} else {
+		adjs = make([]*edgeTypeAdj, 0, len(idx.edgeTypes))
+		for _, adj := range idx.edgeTypes {
+			adjs = append(adjs, adj)
+		}
+	}
+	if len(adjs) == 0 {
+		return nil
+	}
+
+	var active []int64
+	for u := range slotSet {
+		found := false
+		for _, adj := range adjs {
+			if int(u) < adj.csrNodes {
+				for _, v := range adj.outDst[adj.outOff[u]:adj.outOff[u+1]] {
+					if _, ok := slotSet[v]; ok {
+						found = true
+						break
+					}
+				}
+			}
+			if !found && adj.addOut != nil {
+				for _, v := range adj.addOut[u] {
+					if _, ok := slotSet[v]; ok {
+						found = true
+						break
+					}
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if found {
+			active = append(active, idx.slotToID[u])
+		}
+	}
+	return active
+}
+
+const (
+	edgeCols      = "e.id, e.source_id, e.target_id, e.type, e.name, e.created_at, e.updated_at, e.properties"
+	sqlInsertEdge = "INSERT INTO edges (source_id, target_id, type, name, properties, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?);"
+	sqlSelectEdge = "SELECT " + edgeCols + " FROM edges e WHERE e.id = ?;"
+	sqlEdgeTopo   = "SELECT source_id, target_id, type FROM edges WHERE id = ?;"
+	sqlEdgesBySrc = "SELECT " + edgeCols + " FROM edges e WHERE e.source_id = ?;"
+	sqlUpdateEdge = "UPDATE edges SET type = ?, name = ?, properties = ?, updated_at = ? WHERE id = ?;"
+	sqlDeleteEdge = "DELETE FROM edges WHERE id = ?;"
+)
+
+func edgeTopology(conn *sqlite.Conn, id int64) (srcID, dstID int64, edgeType string, ok bool) {
+	stmt, err := conn.Prepare(sqlEdgeTopo)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	stmt.BindInt64(1, id)
+	hasRow, err := stmt.Step()
+	if err == nil && hasRow {
+		srcID = stmt.ColumnInt64(0)
+		dstID = stmt.ColumnInt64(1)
+		edgeType = stmt.ColumnText(2)
+		ok = true
+	}
+	stmt.Reset()
+	return srcID, dstID, edgeType, ok
 }
 
 func createEdgeInternal(conn *sqlite.Conn, e *Edge) error {
@@ -80,11 +230,18 @@ func createEdgeInternal(conn *sqlite.Conn, e *Edge) error {
 	}
 
 	now := timestamp()
-	err = sqlitex.Execute(conn,
-		"INSERT INTO edges (source_id, target_id, type, name, properties, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?);",
-		&sqlitex.ExecOptions{Args: []any{e.SourceID, e.TargetID, e.Type, e.Name, props, now, now}},
-	)
+	stmt, err := conn.Prepare(sqlInsertEdge)
 	if err != nil {
+		return fmt.Errorf("graph: insert edge: %w", err)
+	}
+	stmt.BindInt64(1, e.SourceID)
+	stmt.BindInt64(2, e.TargetID)
+	stmt.BindText(3, e.Type)
+	stmt.BindText(4, e.Name)
+	stmt.BindText(5, props)
+	stmt.BindText(6, now)
+	stmt.BindText(7, now)
+	if err := stepAndReset(stmt); err != nil {
 		return fmt.Errorf("graph: insert edge: %w", err)
 	}
 	e.ID = conn.LastInsertRowID()
@@ -92,8 +249,6 @@ func createEdgeInternal(conn *sqlite.Conn, e *Edge) error {
 
 	return nil
 }
-
-const edgeCols = "e.id, e.source_id, e.target_id, e.type, e.name, e.created_at, e.updated_at, e.properties"
 
 // scanEdge reads a row selected with edgeCols.
 func scanEdge(stmt *sqlite.Stmt) (*Edge, error) {
@@ -112,68 +267,104 @@ func scanEdge(stmt *sqlite.Stmt) (*Edge, error) {
 }
 
 func getEdgeInternal(conn *sqlite.Conn, id int64) (*Edge, error) {
-	var e *Edge
-	err := sqlitex.Execute(conn,
-		"SELECT "+edgeCols+" FROM edges e WHERE e.id = ?;",
-		&sqlitex.ExecOptions{
-			Args: []any{id},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				var err error
-				e, err = scanEdge(stmt)
-				return err
-			},
-		},
-	)
+	stmt, err := conn.Prepare(sqlSelectEdge)
 	if err != nil {
 		return nil, fmt.Errorf("graph: get edge: %w", err)
 	}
-	if e == nil {
+	stmt.BindInt64(1, id)
+	hasRow, err := stmt.Step()
+	if err != nil {
+		stmt.Reset()
+		return nil, fmt.Errorf("graph: get edge: %w", err)
+	}
+	if !hasRow {
+		stmt.Reset()
 		return nil, fmt.Errorf("graph: edge %d not found", id)
+	}
+	e, err := scanEdge(stmt)
+	resetErr := stmt.Reset()
+	if err != nil {
+		return nil, fmt.Errorf("graph: get edge: %w", err)
+	}
+	if resetErr != nil {
+		return nil, fmt.Errorf("graph: get edge: %w", resetErr)
 	}
 	return e, nil
 }
 
-// edgesBetweenInternal binds the ID and type lists as JSON arrays, so the SQL
-// text does not vary with their lengths. Each node's outgoing edges are read
-// from the (source_id, type, target_id) index, and the target is checked
-// against the set. The unary + on target_id stops the planner from seeking
-// the target index once per (source, target) pair, which is quadratic in the
-// number of nodes.
 func edgesBetweenInternal(conn *sqlite.Conn, nodeIDs []int64, types []string) ([]*Edge, error) {
-	if len(nodeIDs) == 0 {
+	return edgesBetweenSources(conn, nodeIDs, nodeIDs, types)
+}
+
+func edgesBetweenSources(conn *sqlite.Conn, sources, allIDs []int64, types []string) ([]*Edge, error) {
+	if len(sources) == 0 || len(allIDs) == 0 {
 		return nil, nil
 	}
-	ids, err := json.Marshal(nodeIDs)
-	if err != nil {
-		return nil, fmt.Errorf("graph: encode node IDs: %w", err)
+	idSet := make(map[int64]struct{}, len(allIDs))
+	for _, id := range allIDs {
+		idSet[id] = struct{}{}
 	}
-	query := "SELECT " + edgeCols + " FROM (SELECT DISTINCT value AS id FROM json_each(?)) s" +
-		" CROSS JOIN edges e ON e.source_id = s.id" +
-		" WHERE +e.target_id IN (SELECT value FROM json_each(?))"
-	args := []any{string(ids), string(ids)}
-	if len(types) > 0 {
-		t, err := json.Marshal(types)
-		if err != nil {
-			return nil, fmt.Errorf("graph: encode edge types: %w", err)
+	srcSet := idSet
+	if len(sources) != len(allIDs) {
+		srcSet = make(map[int64]struct{}, len(sources))
+		for _, id := range sources {
+			srcSet[id] = struct{}{}
 		}
-		query += " AND e.type IN (SELECT value FROM json_each(?))"
-		args = append(args, string(t))
+	}
+	var typeSet map[string]struct{}
+	if len(types) > 0 {
+		typeSet = make(map[string]struct{}, len(types))
+		for _, t := range types {
+			typeSet[t] = struct{}{}
+		}
+	}
+
+	stmt, err := conn.Prepare(sqlEdgesBySrc)
+	if err != nil {
+		return nil, fmt.Errorf("graph: edges between: %w", err)
 	}
 
 	var edges []*Edge
-	err = sqlitex.Execute(conn, query+";", &sqlitex.ExecOptions{
-		Args: args,
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			e, err := scanEdge(stmt)
+	for srcID := range srcSet {
+		stmt.BindInt64(1, srcID)
+		for {
+			hasRow, err := stmt.Step()
 			if err != nil {
-				return err
+				stmt.Reset()
+				return nil, fmt.Errorf("graph: edges between: %w", err)
+			}
+			if !hasRow {
+				break
+			}
+			targetID := stmt.ColumnInt64(2)
+			if _, ok := idSet[targetID]; !ok {
+				continue
+			}
+			edgeType := stmt.ColumnText(3)
+			if typeSet != nil {
+				if _, ok := typeSet[edgeType]; !ok {
+					continue
+				}
+			}
+			e := &Edge{
+				ID:        stmt.ColumnInt64(0),
+				SourceID:  stmt.ColumnInt64(1),
+				TargetID:  targetID,
+				Type:      edgeType,
+				Name:      stmt.ColumnText(4),
+				CreatedAt: stmt.ColumnText(5),
+				UpdatedAt: stmt.ColumnText(6),
+			}
+			e.Properties, err = UnmarshalProperties(stmt.ColumnText(7))
+			if err != nil {
+				stmt.Reset()
+				return nil, fmt.Errorf("graph: edges between: %w", err)
 			}
 			edges = append(edges, e)
-			return nil
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("graph: edges between: %w", err)
+		}
+		if err := stmt.Reset(); err != nil {
+			return nil, fmt.Errorf("graph: edges between: %w", err)
+		}
 	}
 	return edges, nil
 }
@@ -185,11 +376,16 @@ func updateEdgeInternal(conn *sqlite.Conn, e *Edge) error {
 	}
 
 	now := timestamp()
-	err = sqlitex.Execute(conn,
-		"UPDATE edges SET type = ?, name = ?, properties = ?, updated_at = ? WHERE id = ?;",
-		&sqlitex.ExecOptions{Args: []any{e.Type, e.Name, props, now, e.ID}},
-	)
+	stmt, err := conn.Prepare(sqlUpdateEdge)
 	if err != nil {
+		return fmt.Errorf("graph: update edge: %w", err)
+	}
+	stmt.BindText(1, e.Type)
+	stmt.BindText(2, e.Name)
+	stmt.BindText(3, props)
+	stmt.BindText(4, now)
+	stmt.BindInt64(5, e.ID)
+	if err := stepAndReset(stmt); err != nil {
 		return fmt.Errorf("graph: update edge: %w", err)
 	}
 	if conn.Changes() == 0 {
@@ -201,11 +397,12 @@ func updateEdgeInternal(conn *sqlite.Conn, e *Edge) error {
 }
 
 func deleteEdgeInternal(conn *sqlite.Conn, id int64) error {
-	err := sqlitex.Execute(conn,
-		"DELETE FROM edges WHERE id = ?;",
-		&sqlitex.ExecOptions{Args: []any{id}},
-	)
+	stmt, err := conn.Prepare(sqlDeleteEdge)
 	if err != nil {
+		return fmt.Errorf("graph: delete edge: %w", err)
+	}
+	stmt.BindInt64(1, id)
+	if err := stepAndReset(stmt); err != nil {
 		return fmt.Errorf("graph: delete edge: %w", err)
 	}
 	if conn.Changes() == 0 {
